@@ -19144,6 +19144,26 @@ fn test_m5_r12_cross_actor_automod_tombstone_and_settled_routes() {
     run_in_headless_subprocess("test_m5_r12_cross_actor_automod_tombstone_and_settled_routes");
 }
 
+#[derive(Default)]
+struct R12CommitGate(std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>);
+
+impl R12CommitGate {
+    // Arm just the next request. Other requests and the foreground executor
+    // keep running while the mock handler waits for the settled-view assertion.
+    fn arm(&self) -> tokio::sync::oneshot::Sender<()> {
+        let (release, wait) = tokio::sync::oneshot::channel();
+        assert!(self.0.lock().unwrap().replace(wait).is_none());
+        release
+    }
+
+    async fn wait(&self) {
+        let receiver = self.0.lock().unwrap().take();
+        if let Some(receiver) = receiver {
+            receiver.await.expect("test dropped the commit gate before release");
+        }
+    }
+}
+
 struct R12MockState {
     alice_id: String,
     bot_id: String,
@@ -19174,7 +19194,7 @@ struct R12MockState {
             Vec<gpui_telegram_proto::community_contracts::ModLogEntryDto>,
         >,
     >,
-    mod_action_pre_delay_ms: std::sync::atomic::AtomicU64,
+    mod_action_gate: R12CommitGate,
     mod_action_received: std::sync::atomic::AtomicUsize,
     mod_action_completed: std::sync::atomic::AtomicUsize,
     last_mod_action_actor: std::sync::Mutex<Option<String>>,
@@ -19186,15 +19206,15 @@ struct R12MockState {
     comment_patch_committed: std::sync::atomic::AtomicUsize,
     comment_patch_completed: std::sync::atomic::AtomicUsize,
     delete_comment_completed: std::sync::atomic::AtomicUsize,
-    create_comment_pre_delay_ms: std::sync::atomic::AtomicU64,
+    create_comment_gate: R12CommitGate,
     create_comment_received: std::sync::atomic::AtomicUsize,
     create_comment_completed: std::sync::atomic::AtomicUsize,
     last_create_comment_actor: std::sync::Mutex<Option<String>>,
-    summon_pre_delay_ms: std::sync::atomic::AtomicU64,
+    summon_gate: R12CommitGate,
     summon_received: std::sync::atomic::AtomicUsize,
     summon_completed: std::sync::atomic::AtomicUsize,
     last_summon_actor: std::sync::Mutex<Option<String>>,
-    create_post_pre_delay_ms: std::sync::atomic::AtomicU64,
+    create_post_gate: R12CommitGate,
     create_post_received: std::sync::atomic::AtomicUsize,
     create_post_completed: std::sync::atomic::AtomicUsize,
     last_create_post_actor: std::sync::Mutex<Option<String>>,
@@ -19379,7 +19399,7 @@ fn spawn_r12_server(
         comm_get_post_delays_by_slug: std::sync::Mutex::new(HashMap::new()),
         mod_queue_by_slug: std::sync::Mutex::new(mq_map),
         mod_logs_by_slug: std::sync::Mutex::new(logs_map),
-        mod_action_pre_delay_ms: AtomicU64::new(0),
+        mod_action_gate: R12CommitGate::default(),
         mod_action_received: AtomicUsize::new(0),
         mod_action_completed: AtomicUsize::new(0),
         last_mod_action_actor: std::sync::Mutex::new(None),
@@ -19391,15 +19411,15 @@ fn spawn_r12_server(
         comment_patch_committed: AtomicUsize::new(0),
         comment_patch_completed: AtomicUsize::new(0),
         delete_comment_completed: AtomicUsize::new(0),
-        create_comment_pre_delay_ms: AtomicU64::new(0),
+        create_comment_gate: R12CommitGate::default(),
         create_comment_received: AtomicUsize::new(0),
         create_comment_completed: AtomicUsize::new(0),
         last_create_comment_actor: std::sync::Mutex::new(None),
-        summon_pre_delay_ms: AtomicU64::new(0),
+        summon_gate: R12CommitGate::default(),
         summon_received: AtomicUsize::new(0),
         summon_completed: AtomicUsize::new(0),
         last_summon_actor: std::sync::Mutex::new(None),
-        create_post_pre_delay_ms: AtomicU64::new(0),
+        create_post_gate: R12CommitGate::default(),
         create_post_received: AtomicUsize::new(0),
         create_post_completed: AtomicUsize::new(0),
         last_create_post_actor: std::sync::Mutex::new(None),
@@ -19624,10 +19644,7 @@ async fn handle_r12_request(
         let req: ModActionRequest = serde_json::from_slice(body_bytes).expect("r12 mod action");
         *st.last_mod_action_actor.lock().unwrap() = acting_actor.clone();
         st.mod_action_received.fetch_add(1, Ordering::SeqCst);
-        let pre = st.mod_action_pre_delay_ms.swap(0, Ordering::SeqCst);
-        if pre > 0 {
-            tokio::time::sleep(Duration::from_millis(pre)).await;
-        }
+        st.mod_action_gate.wait().await;
         {
             let mut mq = st.mod_queue_by_slug.lock().unwrap();
             if let Some(list) = mq.get_mut(&slug) {
@@ -19708,10 +19725,7 @@ async fn handle_r12_post_comment_routes(
         let req: CreatePostRequest = serde_json::from_slice(body_bytes).expect("r12 create post");
         *st.last_create_post_actor.lock().unwrap() = acting_actor;
         st.create_post_received.fetch_add(1, Ordering::SeqCst);
-        let pre = st.create_post_pre_delay_ms.swap(0, Ordering::SeqCst);
-        if pre > 0 {
-            tokio::time::sleep(Duration::from_millis(pre)).await;
-        }
+        st.create_post_gate.wait().await;
         let mut created = {
             let mut posts = st.posts.lock().unwrap();
             let pid = format!("p_r12_new_{}", posts.len() + 1);
@@ -19745,10 +19759,7 @@ async fn handle_r12_post_comment_routes(
         let req: CreateCommentRequest = serde_json::from_slice(body_bytes).expect("r12 create comment");
         *st.last_create_comment_actor.lock().unwrap() = acting_actor;
         st.create_comment_received.fetch_add(1, Ordering::SeqCst);
-        let pre = st.create_comment_pre_delay_ms.swap(0, Ordering::SeqCst);
-        if pre > 0 {
-            tokio::time::sleep(Duration::from_millis(pre)).await;
-        }
+        st.create_comment_gate.wait().await;
         let comment = {
             let mut cm = st.comments_by_post.lock().unwrap();
             let vec = cm.entry(pid.clone()).or_default();
@@ -19781,10 +19792,7 @@ async fn handle_r12_post_comment_routes(
         let _req: SummonBotRequest = serde_json::from_slice(body_bytes).expect("r12 summon");
         *st.last_summon_actor.lock().unwrap() = acting_actor;
         st.summon_received.fetch_add(1, Ordering::SeqCst);
-        let pre = st.summon_pre_delay_ms.swap(0, Ordering::SeqCst);
-        if pre > 0 {
-            tokio::time::sleep(Duration::from_millis(pre)).await;
-        }
+        st.summon_gate.wait().await;
         let created = {
             let mut cm = st.comments_by_post.lock().unwrap();
             let vec = cm.entry(pid.clone()).or_default();
@@ -20333,7 +20341,7 @@ async fn run_r12_t02_t03_tombstone_and_mod_queue(
     );
     let ma_rx_3a = srv.mod_action_received.load(Ordering::SeqCst);
     let ma_done_3a = srv.mod_action_completed.load(Ordering::SeqCst);
-    srv.mod_action_pre_delay_ms.store(220, Ordering::SeqCst);
+    let release_commit = srv.mod_action_gate.arm();
     let _ = cw.update(app, |w, cx| {
         w.execute_post_mod_action(srv.slug_rust.clone(), srv.p_mod1.clone(), ModActionKind::Remove, cx);
     });
@@ -20354,6 +20362,7 @@ async fn run_r12_t02_t03_tombstone_and_mod_queue(
         .await,
         "T12-03a setup: ModQueue must settle with pending q_r12_1 before Remove commits"
     );
+    release_commit.send(()).expect("mock mutation must be pending");
     assert!(
         pump_until(app, Duration::from_secs(5), |cx| {
             let st = &cw.read(cx).state;
@@ -20400,7 +20409,7 @@ async fn run_r12_t02_t03_tombstone_and_mod_queue(
     );
     let ma_rx_3b = srv.mod_action_received.load(Ordering::SeqCst);
     let ma_done_3b = srv.mod_action_completed.load(Ordering::SeqCst);
-    srv.mod_action_pre_delay_ms.store(220, Ordering::SeqCst);
+    let release_commit = srv.mod_action_gate.arm();
     let _ = cw.update(app, |w, cx| {
         w.execute_mod_decision(
             srv.slug_rust.clone(),
@@ -20433,6 +20442,7 @@ async fn run_r12_t02_t03_tombstone_and_mod_queue(
         .await,
         "T12-03b setup: co-mod Bot ModQueue must settle with q_r12_2 before Alice Remove commits"
     );
+    release_commit.send(()).expect("mock mutation must be pending");
     assert!(
         pump_until(app, Duration::from_secs(5), |cx| {
             let st = &cw.read(cx).state;
@@ -20474,7 +20484,7 @@ async fn run_r12_t04_t05_t06_settled_routes_and_same_tick_guard(
     );
     let cc_rx = srv.create_comment_received.load(Ordering::SeqCst);
     let cc_done = srv.create_comment_completed.load(Ordering::SeqCst);
-    srv.create_comment_pre_delay_ms.store(220, Ordering::SeqCst);
+    let release_commit = srv.create_comment_gate.arm();
     let _ = cw.update(app, |w, cx| {
         w.state.detail_reply_draft = "Cross-actor reply from Alice".to_string();
         w.submit_detail_reply(cx);
@@ -20497,6 +20507,7 @@ async fn run_r12_t04_t05_t06_settled_routes_and_same_tick_guard(
         pump_until(app, Duration::from_secs(4), |cx| {
             let st = &cw.read(cx).state;
             !st.detail_loading
+                && st.active_actor_id == srv.bot_id
                 && st
                     .detail_post
                     .as_ref()
@@ -20505,6 +20516,7 @@ async fn run_r12_t04_t05_t06_settled_routes_and_same_tick_guard(
         .await,
         "T12-04a setup: Bot PostDetail must settle with 0 comments before Alice reply commits"
     );
+    release_commit.send(()).expect("mock mutation must be pending");
     assert!(
         pump_until(app, Duration::from_secs(5), |cx| {
             let st = &cw.read(cx).state;
@@ -20535,7 +20547,7 @@ async fn run_r12_t04_t05_t06_settled_routes_and_same_tick_guard(
     );
     let sum_rx = srv.summon_received.load(Ordering::SeqCst);
     let sum_done = srv.summon_completed.load(Ordering::SeqCst);
-    srv.summon_pre_delay_ms.store(220, Ordering::SeqCst);
+    let release_commit = srv.summon_gate.arm();
     let _ = cw.update(app, |w, cx| {
         w.summon_bot_with_options(
             srv.p_empty.clone(),
@@ -20563,6 +20575,7 @@ async fn run_r12_t04_t05_t06_settled_routes_and_same_tick_guard(
         pump_until(app, Duration::from_secs(4), |cx| {
             let st = &cw.read(cx).state;
             !st.detail_loading
+                && st.active_actor_id == srv.bot_id
                 && st
                     .detail_post
                     .as_ref()
@@ -20571,6 +20584,7 @@ async fn run_r12_t04_t05_t06_settled_routes_and_same_tick_guard(
         .await,
         "T12-04b setup: Bot PostDetail must settle with 1 comment before summon commits"
     );
+    release_commit.send(()).expect("mock mutation must be pending");
     assert!(
         pump_until(app, Duration::from_secs(5), |cx| {
             let st = &cw.read(cx).state;
@@ -20602,7 +20616,7 @@ async fn run_r12_t04_t05_t06_settled_routes_and_same_tick_guard(
     );
     let cp_rx = srv.create_post_received.load(Ordering::SeqCst);
     let cp_done = srv.create_post_completed.load(Ordering::SeqCst);
-    srv.create_post_pre_delay_ms.store(220, Ordering::SeqCst);
+    let release_commit = srv.create_post_gate.arm();
     let _ = cw.update(app, |w, cx| {
         w.state.quick_post_body = "Alice Cross-Actor Public Post".to_string();
         w.submit_quick_post(cx);
@@ -20634,6 +20648,7 @@ async fn run_r12_t04_t05_t06_settled_routes_and_same_tick_guard(
         .await,
         "T12-04c setup: Bot Feed must settle without Alice's delayed post first"
     );
+    release_commit.send(()).expect("mock mutation must be pending");
     assert!(
         pump_until(app, Duration::from_secs(5), |cx| {
             let st = &cw.read(cx).state;

@@ -28,9 +28,13 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/deploy-backend.yml"
+      - ".github/scripts/gpui-*"
+      - ".github/scripts/test-gpui-*"
   pull_request:
     paths:
       - ".github/workflows/deploy-backend.yml"
+      - ".github/scripts/gpui-*"
+      - ".github/scripts/test-gpui-*"
   workflow_dispatch:
     inputs:
       preflight_only:
@@ -38,6 +42,10 @@ on:
         required: false
         default: true
         type: boolean
+      rehearsal_backup:
+        description: "Optional private VM snapshot for no-restart first-upgrade rollback rehearsal"
+        required: false
+        type: string
       verify_live_routes:
         description: "Run live post-deploy verification against Cloud VM & https://connect.ombhrum.com"
         required: false
@@ -46,7 +54,6 @@ on:
 
 permissions:
   contents: read
-  id-token: write
 
 concurrency:
   group: gpui-telegram-deploy-backend-${{ github.ref }}
@@ -62,7 +69,6 @@ env:
 
 jobs:
   validate-deploy-workflow:
-    if: github.event_name == 'pull_request'
     permissions:
       contents: read
     runs-on: ubuntu-22.04
@@ -72,6 +78,7 @@ jobs:
           persist-credentials: false
       - name: Parse workflow and check embedded Bash syntax
         run: |
+          bash -n .github/scripts/gpui-db-rehearsal.sh
           ruby -ryaml -ropen3 <<'RUBY'
           workflow = YAML.safe_load_file(".github/workflows/deploy-backend.yml", aliases: false)
           steps = workflow.fetch("jobs").fetch("build-and-deploy-backend").fetch("steps")
@@ -82,14 +89,123 @@ jobs:
             abort("#{step.fetch('name')}: #{err}") unless result.success?
           end
           puts "Deployment Bash syntax passed"
+
+          require "tmpdir"
+          require "json"
+          gate = steps.find { |step| step["name"] == "Require successful exact main CI before production deployment" }.fetch("run")
+          good = "b" * 40
+          required = [
+            "Windows x86_64 Turbo Check & Binary Build",
+            "Linux Turbo Check & Nextest (mold + sccache)",
+            "macOS Apple Silicon Turbo Check & Nextest (sccache)",
+            "Ledger Closure & Static Parity Audit (3,441 Upstream Files)"
+          ]
+          [
+            ["exact CI all green", good, "success", required, true, "Required CI passed"],
+            ["superseded commit", "a" * 40, "success", required, false, "superseded"],
+            ["exact CI failed", good, "failure", required, false, "did not succeed"],
+            ["exact CI cancelled", good, "cancelled", required, false, "did not succeed"],
+            ["required job missing", good, "success", required.drop(1), false, "Required CI jobs missing"]
+          ].each do |name, live, conclusion, jobs, expected, message|
+            Dir.mktmpdir do |dir|
+              File.write("#{dir}/ref.json", JSON.generate(object: {sha: live}))
+              File.write("#{dir}/runs.json", JSON.generate(workflow_runs: [
+                {id: 23, head_sha: good, head_branch: "main", event: "push", status: "completed", conclusion: conclusion, run_number: 7}
+              ]))
+              File.write("#{dir}/jobs.json", JSON.generate(jobs: jobs.map { |job| {name: job, conclusion: "success"} }))
+              File.write("#{dir}/curl", <<~'MOCK')
+                #!/usr/bin/env bash
+                set -eu
+                for argument in "$@"; do
+                  case "$argument" in
+                    */git/ref/heads/main) cat "$FIXTURES/ref.json"; exit ;;
+                    */actions/workflows/ci.yml/runs\?*) cat "$FIXTURES/runs.json"; exit ;;
+                    */actions/runs/23/jobs\?*) cat "$FIXTURES/jobs.json"; exit ;;
+                  esac
+                done
+                exit 9
+              MOCK
+              File.chmod(0755, "#{dir}/curl")
+              env = {
+                "PATH" => "#{dir}:#{ENV.fetch("PATH")}",
+                "FIXTURES" => dir,
+                "GITHUB_API_URL" => "https://api.example.invalid",
+                "GITHUB_REPOSITORY" => "example/deploy-gate-test",
+                "GITHUB_SHA" => good,
+                "GH_TOKEN" => "not-a-credential"
+              }
+              stdout, stderr, result = Open3.capture3(env, "bash", stdin_data: gate)
+              abort("#{name}: #{stdout} #{stderr}") unless result.success? == expected && stdout.include?(message)
+            end
+            puts "#{name}: passed"
+          end
           RUBY
 
+      - name: Exercise deployment lock, snapshot, cutover and rollback failures
+        run: python3 .github/scripts/test-gpui-deploy.py
+
+      - name: Exercise offline SQLite migration and restore fixture
+        timeout-minutes: 5
+        run: bash .github/scripts/test-gpui-db-rehearsal.sh
+
   build-and-deploy-backend:
+    needs: validate-deploy-workflow
     name: Build & Deploy gpui_telegram_server (Ubuntu 22.04 -> Cloud VM)
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || vars.GPUI_BACKEND_AUTODEPLOY == 'true')
     runs-on: ubuntu-22.04
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Require successful exact main CI before production deployment
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.preflight_only || inputs.rehearsal_backup != '' }}
+        timeout-minutes: 180
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          api() {
+            curl --silent --show-error --fail --retry 2 --max-time 15 \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H 'Accept: application/vnd.github+json' \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/$1"
+          }
+          runs_path="actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$GITHUB_SHA&per_page=10"
+          for ((i=0; i<680; i++)); do
+            live="$(api "git/ref/heads/main" | jq -er '.object.sha')"
+            if [ "$live" != "$GITHUB_SHA" ]; then
+              echo "::error::This deployment is superseded by a newer main commit."
+              exit 1
+            fi
+            run="$(api "$runs_path" | jq -c --arg sha "$GITHUB_SHA" \
+              '[.workflow_runs[] | select(.head_sha == $sha and .head_branch == "main" and .event == "push")] | max_by(.run_number) // empty')"
+            if [ -n "$run" ] && jq -e '.status == "completed"' <<< "$run" >/dev/null; then
+              if ! jq -e '.conclusion == "success"' <<< "$run" >/dev/null; then
+                echo "::error::CI for this exact main commit did not succeed."
+                exit 1
+              fi
+              run_id="$(jq -er '.id | numbers' <<< "$run")"
+              api "actions/runs/$run_id/jobs?filter=latest&per_page=100" |
+                jq -e '
+                  [.jobs[] | select(.conclusion=="success") | .name] as $ok |
+                  ["Windows x86_64 Turbo Check & Binary Build",
+                   "Linux Turbo Check & Nextest (mold + sccache)",
+                   "macOS Apple Silicon Turbo Check & Nextest (sccache)",
+                   "Ledger Closure & Static Parity Audit (3,441 Upstream Files)"]
+                  | all(. as $required | $ok | index($required) != null)
+                ' >/dev/null || { echo "::error::Required CI jobs missing or not successful."; exit 1; }
+              echo "Required CI passed for $GITHUB_SHA (run $run_id)."
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "::error::Timed out waiting for CI on this exact main commit."
+          exit 1
 
       - name: Install Build Dependencies & mold Linker
         run: |
@@ -128,50 +244,38 @@ jobs:
             target/release/publish_fabushi_miniapp
           retention-days: 7
 
-      - name: Detect Cloud VM Deployment Transport
-        id: deploy_mode
+      - name: Recheck main freshness after build
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.preflight_only || inputs.rehearsal_backup != '' }}
         env:
-          SSH_HOST: ${{ secrets.BACKEND_SSH_HOST }}
-          SSH_KEY: ${{ secrets.BACKEND_SSH_PRIVATE_KEY }}
-          GCP_WIF: ${{ vars.GPUI_BACKEND_WIF_PROVIDER || secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
-          GCP_SA: ${{ vars.GPUI_BACKEND_DEPLOY_SERVICE_ACCOUNT || secrets.GCP_SERVICE_ACCOUNT }}
-          PREFLIGHT_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.preflight_only }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if [ -n "${GCP_WIF:-}" ] && [ -n "${GCP_SA:-}" ]; then
-            echo "mode=gcp" >> "$GITHUB_OUTPUT"
-          elif [ -n "${SSH_HOST:-}" ] && [ -n "${SSH_KEY:-}" ] && [ "$PREFLIGHT_ONLY" != true ]; then
-            echo "mode=ssh" >> "$GITHUB_OUTPUT"
-          else
-            echo "::error::No eligible VM deployment transport is configured"
+          live="$(curl --silent --show-error --fail --retry 2 --max-time 15 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/git/ref/heads/main" | jq -er '.object.sha')"
+          if [ "$live" != "$GITHUB_SHA" ]; then
+            echo "::error::This build was superseded before deployment."
             exit 1
           fi
 
       - name: Authenticate to Google Cloud via Workload Identity Federation
-        if: steps.deploy_mode.outputs.mode == 'gcp'
         id: gcp_auth
         uses: google-github-actions/auth@v2
         with:
-          workload_identity_provider: ${{ vars.GPUI_BACKEND_WIF_PROVIDER || secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
-          service_account: ${{ vars.GPUI_BACKEND_DEPLOY_SERVICE_ACCOUNT || secrets.GCP_SERVICE_ACCOUNT }}
+          workload_identity_provider: ${{ vars.GPUI_BACKEND_WIF_PROVIDER }}
+          service_account: gpui-backend-deployer@project-07a836a9-9c7f-46b5-82b.iam.gserviceaccount.com
 
       - name: Set up Google Cloud SDK
-        if: steps.deploy_mode.outputs.mode == 'gcp' && steps.gcp_auth.outcome == 'success'
         uses: google-github-actions/setup-gcloud@v2
 
       - name: Deploy Binaries to Cloud VM (34.46.77.133) via gcloud compute
-        if: steps.deploy_mode.outputs.mode == 'gcp' && steps.gcp_auth.outcome == 'success'
         env:
-          DEPLOY_PATH: ${{ secrets.BACKEND_DEPLOY_PATH }}
-          SERVICE_NAME: ${{ secrets.BACKEND_SERVICE_NAME }}
           VM_HOST_KEY: ${{ vars.GPUI_BACKEND_VM_HOST_KEY }}
           PREFLIGHT_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.preflight_only }}
           VERIFY_LIVE: ${{ github.event_name != 'workflow_dispatch' || inputs.verify_live_routes }}
-          FABUSHI_GITHUB_CLIENT_SECRET: ${{ secrets.FABUSHI_GITHUB_CLIENT_SECRET }}
+          REHEARSAL_BACKUP: ${{ github.event_name == 'workflow_dispatch' && inputs.rehearsal_backup || '' }}
         run: |
           set -euo pipefail
-          REMOTE_DIR="${DEPLOY_PATH:-/opt/fabushi/gpui-server}"
-          SVC="${SERVICE_NAME:-gpui-telegram-server}"
           TARGET_IP="34.46.77.133"
 
           VM_PROJECT="project-07a836a9-9c7f-46b5-82b"
@@ -191,325 +295,53 @@ jobs:
           gce_flags=(--project="$VM_PROJECT" --zone="$VM_ZONE" --quiet
             --ssh-key-file="$ssh_dir/key" --ssh-key-expire-after=10m --strict-host-key-checking=yes)
           dest="ubuntu@$VM_NAME"
+          if [ -n "$REHEARSAL_BACKUP" ]; then
+            if [ "$PREFLIGHT_ONLY" != true ] || [ "$VERIFY_LIVE" != false ] ||
+               [[ ! "$REHEARSAL_BACKUP" =~ ^/opt/fabushi/gpui-rehearsal-backup\.[A-Za-z0-9]{8}$ ]]; then
+              echo "::error::A valid rehearsal backup requires preflight_only=true."
+              exit 1
+            fi
+          fi
           if [ "$PREFLIGHT_ONLY" = true ]; then
             gcloud compute ssh "$dest" "${gce_flags[@]}" --command 'sudo -n true && systemctl is-active gpui-telegram-server && curl -fsS http://127.0.0.1:8080/health >/dev/null'
+            if [ -n "$REHEARSAL_BACKUP" ]; then
+              stage="$(gcloud compute ssh "$dest" "${gce_flags[@]}" --command 'mktemp -d /tmp/gpui-release.XXXXXXXX')"
+              [[ "$stage" =~ ^/tmp/gpui-release\.[A-Za-z0-9]{8}$ ]]
+              cleanup_rehearsal() {
+                gcloud compute ssh "$dest" "${gce_flags[@]}" --command "rm -rf -- '$stage'" >/dev/null || true
+                rm -rf -- "$ssh_dir"
+              }
+              trap cleanup_rehearsal EXIT
+              gcloud compute scp "${gce_flags[@]}" target/release/gpui_telegram_server \
+                target/release/{fabushi_miniapp_server,publish_fabushi_miniapp} .github/scripts/{gpui-db-rehearsal.sh,gpui-deploy.py} "$dest:$stage/"
+              [[ "$expected_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+              units="gpui-telegram-server.service fabushi-miniapp-server.service"
+              stamp="systemctl show --property=Id,MainPID,InvocationID,ActiveEnterTimestampMonotonic,ActiveState $units"
+              before="$(gcloud compute ssh "$dest" "${gce_flags[@]}" --command "systemctl is-active --quiet gpui-telegram-server && systemctl is-active --quiet fabushi-miniapp-server && $stamp")"
+              gcloud compute ssh "$dest" "${gce_flags[@]}" --command \
+                "sudo -n /usr/bin/python3 -I '$stage/gpui-deploy.py' '$stage' '$GITHUB_SHA' '$expected_version' '$REHEARSAL_BACKUP'"
+              after="$(gcloud compute ssh "$dest" "${gce_flags[@]}" --command "$stamp")"
+              [[ "$before" == "$after" ]]
+              gcloud compute ssh "$dest" "${gce_flags[@]}" --command "rm -rf -- '$stage'"
+              trap 'rm -rf -- "$ssh_dir"' EXIT
+            fi
             echo "Scoped VM preflight passed; services were not restarted"
             exit 0
           fi
 
+          [[ "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ && "$expected_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           stage="$(gcloud compute ssh "$dest" "${gce_flags[@]}" --command 'mktemp -d /tmp/gpui-release.XXXXXXXX')"
-          [[ "$stage" =~ ^/tmp/gpui-release\.[A-Za-z0-9]+$ ]]
-          gcloud compute scp "${gce_flags[@]}" \
-            target/release/gpui_telegram_server \
-            target/release/fabushi_miniapp_server \
-            target/release/publish_fabushi_miniapp \
-            "$dest:$stage/"
-          if [ -n "${FABUSHI_GITHUB_CLIENT_SECRET:-}" ]; then
-            secret_file="$ssh_dir/github-oauth.env"
-            (umask 077; printf 'FABUSHI_GITHUB_CLIENT_SECRET=%s\n' "$FABUSHI_GITHUB_CLIENT_SECRET" > "$secret_file")
-            gcloud compute scp "${gce_flags[@]}" "$secret_file" "$dest:$stage/github-oauth.env"
-            rm -f -- "$secret_file"
-          fi
-          gcloud compute ssh "$dest" "${gce_flags[@]}" --command "bash -s" <<EOF
-          set -euo pipefail
-          trap 'rm -rf -- "${stage}"' EXIT
-          sudo mkdir -p "${REMOTE_DIR}/target/release" /opt/fabushi/data /opt/fabushi/logs
-          backup="\$(sudo mktemp -d /opt/fabushi/gpui-release-backup.XXXXXXXX)"
-          for bin_name in gpui_telegram_server fabushi_miniapp_server publish_fabushi_miniapp; do
-            test -s "${stage}/\${bin_name}"
-            if sudo test -f "${REMOTE_DIR}/target/release/\${bin_name}"; then
-              sudo cp -a "${REMOTE_DIR}/target/release/\${bin_name}" "\$backup/"
-            fi
-          done
-          if sudo test -f "${REMOTE_DIR}/.env"; then
-            sudo cp -a "${REMOTE_DIR}/.env" "\$backup/"
-          fi
-          for bin_name in gpui_telegram_server fabushi_miniapp_server publish_fabushi_miniapp; do
-            sudo install -m 0755 "${stage}/\${bin_name}" "${REMOTE_DIR}/target/release/\${bin_name}.deploy-new"
-            sudo mv -f "${REMOTE_DIR}/target/release/\${bin_name}.deploy-new" "${REMOTE_DIR}/target/release/\${bin_name}"
-          done
-          echo "Previous binaries and environment retained at \$backup"
-
-          sudo python3 - "${REMOTE_DIR}/.env" <<'PYEOF'
-          import os, sys
-
-          target = sys.argv[1]
-          merged = {}
-          order = []
-
-          def load_file(path, allowed_prefixes=None):
-              if not os.path.isfile(path):
-                  return
-              with open(path, "r", encoding="utf-8", errors="ignore") as f:
-                  for raw in f:
-                      line = raw.strip()
-                      if not line or line.startswith("#") or "=" not in line:
-                          continue
-                      if line.startswith("export "):
-                          line = line[7:].strip()
-                      k, v = line.split("=", 1)
-                      k = k.strip()
-                      if not k:
-                          continue
-                      if allowed_prefixes and not any(k.startswith(p) for p in allowed_prefixes):
-                          continue
-                      if k not in merged:
-                          order.append(k)
-                      if v.strip() or k not in merged:
-                          merged[k] = v
-
-          llm_prefixes = (
-              "DEEPSEEK_", "OPENAI_", "ANTHROPIC_", "OPENROUTER_",
-              "NOUS_", "HERMES_", "DACHENG_", "CODEX_",
-              "SLACK_", "DISCORD_", "FABUSHI_GITHUB_", "OPENBOT_GITHUB_",
-              "TELEGRAM_CONNECTOR_", "MCP_"
-          )
-          load_file(target)
-          for p in ("/opt/dacheng-ai/.env", "/opt/fabushi/.env", "/opt/fabushi/ai-backend/.env"):
-              load_file(p, allowed_prefixes=llm_prefixes)
-          load_file("${stage}/github-oauth.env", allowed_prefixes=("FABUSHI_GITHUB_CLIENT_SECRET",))
-
-          defaults = {
-              "MCP_PUBLIC_BASE_URL": "https://connect.ombhrum.com",
-              "MCP_CLIENT_METADATA_URL": "https://connect.ombhrum.com/oauth/mcp-client.json",
-              "FABUSHI_GITHUB_CLIENT_ID": "Iv23liL2h8S0YhSRlDgh",
-              "FABUSHI_GITHUB_APP_SLUG": "fabushi-ai",
+          [[ "$stage" =~ ^/tmp/gpui-release\.[A-Za-z0-9]{8}$ ]]
+          cleanup() {
+            gcloud compute ssh "$dest" "${gce_flags[@]}" --command "rm -rf -- '$stage'" >/dev/null || true
+            rm -rf -- "$ssh_dir"
           }
-          for k, v in defaults.items():
-              if k not in merged:
-                  order.append(k)
-              merged[k] = v
-
-          tmp = target + ".tmp"
-          with open(tmp, "w", encoding="utf-8") as out:
-              for k in order:
-                  out.write(f"{k}={merged[k]}\n")
-          os.chmod(tmp, 0o600)
-          os.replace(tmp, target)
-
-          # Report presence of OAuth connector env keys (names only, never values)
-          for check_key in (
-              "MCP_PUBLIC_BASE_URL",
-              "MCP_CLIENT_METADATA_URL",
-              "FABUSHI_GITHUB_CLIENT_ID",
-              "FABUSHI_GITHUB_APP_SLUG",
-              "FABUSHI_GITHUB_CLIENT_SECRET",
-              "SLACK_CLIENT_ID",
-              "SLACK_CLIENT_SECRET",
-              "DISCORD_CLIENT_ID",
-              "DISCORD_CLIENT_SECRET",
-              "TELEGRAM_CONNECTOR_BOT_TOKEN",
-              "TELEGRAM_CONNECTOR_BOT_USERNAME",
-          ):
-              state = "SET" if merged.get(check_key, "").strip() else "UNSET"
-              print(f"[env-check] {check_key}={state}")
-          PYEOF
-          rm -rf -- "${stage}"
-
-          sudo chown ubuntu:ubuntu "${REMOTE_DIR}/.env"
-          for name in gpui_telegram_server fabushi_miniapp_server publish_fabushi_miniapp; do
-            sudo chown ubuntu:ubuntu "${REMOTE_DIR}/target/release/\$name"
-          done
-          sudo systemctl daemon-reload
-          sudo systemctl restart "${SVC}"
-          if sudo systemctl list-unit-files | grep -q "^fabushi-miniapp-server.service"; then
-            sudo systemctl restart fabushi-miniapp-server
-            sudo systemctl is-active --quiet fabushi-miniapp-server
-          fi
-
-          for i in \$(seq 1 15); do
-            if curl -fsS http://127.0.0.1:8080/health >/dev/null 2>&1; then
-              echo "Backend health check passed on attempt \${i}"
-              curl -fsS http://127.0.0.1:8080/api/v1/status
-              echo ""
-              curl -fsS http://127.0.0.1:8080/oauth/mcp-client.json
-              echo ""
-              exit 0
-            fi
-            sleep 1
-          done
-          sudo journalctl -u "${SVC}" -n 50 --no-pager
-          exit 1
-          EOF
-          if [ "$VERIFY_LIVE" = true ]; then
-            matched=false
-            for attempt in $(seq 1 12); do
-              if curl -fsS --max-time 10 -H 'Cache-Control: no-cache' "https://connect.ombhrum.com/api/v1/status?deploy=${GITHUB_SHA}" |
-                  jq -e --arg version "$expected_version" '.status == "healthy" and .version == $version' >/dev/null; then
-                matched=true
-                break
-              fi
-              sleep 3
-            done
-            if [ "$matched" != true ]; then
-              echo "::error::Public backend did not report expected version $expected_version"
-              exit 1
-            fi
-            curl -fsS --max-time 10 https://connect.ombhrum.com/oauth/mcp-client.json |
-              jq -e '.client_name == "Fabushi"' >/dev/null
-            echo "Verified public backend version $expected_version"
-          fi
-
-      - name: Configure SSH Credentials from GitHub Secrets
-        if: steps.deploy_mode.outputs.mode == 'ssh'
-        env:
-          SSH_KEY: ${{ secrets.BACKEND_SSH_PRIVATE_KEY }}
-          SSH_HOST: ${{ secrets.BACKEND_SSH_HOST }}
-          SSH_PORT: ${{ secrets.BACKEND_SSH_PORT }}
-        run: |
-          mkdir -p ~/.ssh
-          chmod 700 ~/.ssh
-          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
-          chmod 600 ~/.ssh/deploy_key
-          ssh-keyscan -p "${SSH_PORT:-22}" -H "$SSH_HOST" >> ~/.ssh/known_hosts 2>/dev/null || true
-
-      - name: Sync Source & Deploy Binary to Google Cloud VM (SSH)
-        if: steps.deploy_mode.outputs.mode == 'ssh'
-        env:
-          SSH_HOST: ${{ secrets.BACKEND_SSH_HOST }}
-          SSH_PORT: ${{ secrets.BACKEND_SSH_PORT }}
-          SSH_USER: ${{ secrets.BACKEND_SSH_USER }}
-          DEPLOY_PATH: ${{ secrets.BACKEND_DEPLOY_PATH }}
-          SERVICE_NAME: ${{ secrets.BACKEND_SERVICE_NAME }}
-          BACKEND_ENV: ${{ secrets.BACKEND_ENV_FILE }}
-          AI_BACKEND_ENV: ${{ secrets.AI_BACKEND_ENV_FILE }}
-          AI_BACKEND_SERVICE: ${{ secrets.AI_BACKEND_SERVICE_NAME }}
-          FABUSHI_GITHUB_CLIENT_SECRET: ${{ secrets.FABUSHI_GITHUB_CLIENT_SECRET }}
-        run: |
-          PORT_ARG="${SSH_PORT:-22}"
-          REMOTE_DIR="${DEPLOY_PATH:-/opt/fabushi/gpui-server}"
-          SVC="${SERVICE_NAME:-gpui-telegram-server}"
-
-          rsync -az --delete \
-            --exclude 'target/' \
-            --exclude '.git/' \
-            --exclude 'dist/' \
-            --exclude 'artifacts/' \
-            --exclude 'data/' \
-            -e "ssh -i ~/.ssh/deploy_key -p ${PORT_ARG} -o StrictHostKeyChecking=no" \
-            ./ "${SSH_USER}@${SSH_HOST}:/tmp/gpui-server-sync/"
-
-          scp -i ~/.ssh/deploy_key -P "${PORT_ARG}" -o StrictHostKeyChecking=no \
-            target/release/gpui_telegram_server \
-            target/release/fabushi_miniapp_server \
-            target/release/publish_fabushi_miniapp \
-            "${SSH_USER}@${SSH_HOST}:/tmp/"
-
-          rm -f /tmp/gpui_backend.env /tmp/gpui_ai_backend.env /tmp/gpui_oauth_secrets.env
-          if [ -n "${BACKEND_ENV:-}" ]; then
-            umask 077
-            printf '%s\n' "$BACKEND_ENV" > /tmp/gpui_backend.env
-            scp -i ~/.ssh/deploy_key -P "${PORT_ARG}" -o StrictHostKeyChecking=no \
-              /tmp/gpui_backend.env "${SSH_USER}@${SSH_HOST}:/tmp/gpui_backend.env.upload"
-          fi
-          if [ -n "${AI_BACKEND_ENV:-}" ]; then
-            umask 077
-            printf '%s\n' "$AI_BACKEND_ENV" > /tmp/gpui_ai_backend.env
-            scp -i ~/.ssh/deploy_key -P "${PORT_ARG}" -o StrictHostKeyChecking=no \
-              /tmp/gpui_ai_backend.env "${SSH_USER}@${SSH_HOST}:/tmp/gpui_ai_backend.env.upload"
-          fi
-          if [ -n "${FABUSHI_GITHUB_CLIENT_SECRET:-}" ]; then
-            umask 077
-            printf 'FABUSHI_GITHUB_CLIENT_SECRET=%s\n' "${FABUSHI_GITHUB_CLIENT_SECRET}" > /tmp/gpui_oauth_secrets.env
-            scp -i ~/.ssh/deploy_key -P "${PORT_ARG}" -o StrictHostKeyChecking=no \
-              /tmp/gpui_oauth_secrets.env "${SSH_USER}@${SSH_HOST}:/tmp/gpui_oauth_secrets.env.upload"
-          fi
-          rm -f /tmp/gpui_backend.env /tmp/gpui_ai_backend.env /tmp/gpui_oauth_secrets.env
-
-          ssh -i ~/.ssh/deploy_key -p "${PORT_ARG}" -o StrictHostKeyChecking=no "${SSH_USER}@${SSH_HOST}" bash -s <<EOF
-          set -euo pipefail
-          sudo mkdir -p "${REMOTE_DIR}/target/release" /opt/fabushi/data /opt/fabushi/logs
-          sudo rsync -a --exclude 'target/' --exclude '.env' /tmp/gpui-server-sync/ "${REMOTE_DIR}/"
-          for bin_name in gpui_telegram_server fabushi_miniapp_server publish_fabushi_miniapp; do
-            sudo mv "/tmp/\${bin_name}" "${REMOTE_DIR}/target/release/\${bin_name}"
-            sudo chmod 755 "${REMOTE_DIR}/target/release/\${bin_name}"
-          done
-
-          sudo python3 - "${REMOTE_DIR}/.env" <<'PYEOF'
-          import os, sys
-
-          target = sys.argv[1]
-          merged = {}
-          order = []
-
-          def load_file(path, allowed_prefixes=None):
-              if not os.path.isfile(path):
-                  return
-              with open(path, "r", encoding="utf-8", errors="ignore") as f:
-                  for raw in f:
-                      line = raw.strip()
-                      if not line or line.startswith("#") or "=" not in line:
-                          continue
-                      if line.startswith("export "):
-                          line = line[7:].strip()
-                      k, v = line.split("=", 1)
-                      k = k.strip()
-                      if not k:
-                          continue
-                      if allowed_prefixes and not any(k.startswith(p) for p in allowed_prefixes):
-                          continue
-                      if k not in merged:
-                          order.append(k)
-                      if v.strip() or k not in merged:
-                          merged[k] = v
-
-          llm_prefixes = (
-              "DEEPSEEK_", "OPENAI_", "ANTHROPIC_", "OPENROUTER_",
-              "NOUS_", "HERMES_", "DACHENG_", "CODEX_",
-              "SLACK_", "DISCORD_", "FABUSHI_GITHUB_", "OPENBOT_GITHUB_",
-              "TELEGRAM_CONNECTOR_", "MCP_"
-          )
-          load_file(target)
-          for p in ("/opt/dacheng-ai/.env", "/opt/fabushi/.env", "/opt/fabushi/ai-backend/.env"):
-              load_file(p, allowed_prefixes=llm_prefixes)
-          load_file("/tmp/gpui_ai_backend.env.upload", allowed_prefixes=llm_prefixes)
-          load_file("/tmp/gpui_backend.env.upload")
-          load_file("/tmp/gpui_oauth_secrets.env.upload", allowed_prefixes=llm_prefixes)
-
-          defaults = {
-              "MCP_PUBLIC_BASE_URL": "https://connect.ombhrum.com",
-              "MCP_CLIENT_METADATA_URL": "https://connect.ombhrum.com/oauth/mcp-client.json",
-              "FABUSHI_GITHUB_CLIENT_ID": "Iv23liL2h8S0YhSRlDgh",
-              "FABUSHI_GITHUB_APP_SLUG": "fabushi-ai",
-          }
-          for k, v in defaults.items():
-              if k not in merged:
-                  order.append(k)
-              merged[k] = v
-
-          if merged:
-              tmp = target + ".tmp"
-              with open(tmp, "w", encoding="utf-8") as out:
-                  for k in order:
-                      out.write(f"{k}={merged[k]}\n")
-              os.chmod(tmp, 0o600)
-              os.replace(tmp, target)
-          PYEOF
-          rm -f /tmp/gpui_backend.env.upload /tmp/gpui_ai_backend.env.upload /tmp/gpui_oauth_secrets.env.upload
-
-          sudo chown -R ubuntu:ubuntu "${REMOTE_DIR}" /opt/fabushi/data /opt/fabushi/logs || true
-          rm -rf /tmp/gpui-server-sync
-
-          sudo systemctl daemon-reload
-          sudo systemctl restart "${SVC}"
-          if sudo systemctl list-unit-files | grep -q "^fabushi-miniapp-server.service"; then
-            sudo systemctl restart fabushi-miniapp-server || true
-          fi
-          if [ -n "${AI_BACKEND_SERVICE:-}" ]; then
-            sudo systemctl status "${AI_BACKEND_SERVICE}" --no-pager || true
-          fi
-
-          for i in \$(seq 1 15); do
-            if curl -fsS http://127.0.0.1:8080/health >/dev/null 2>&1; then
-              echo "Backend health check passed on attempt \${i}"
-              curl -fsS http://127.0.0.1:8080/api/v1/status
-              echo ""
-              curl -fsS http://127.0.0.1:8080/oauth/mcp-client.json
-              echo ""
-              exit 0
-            fi
-            sleep 1
-          done
-          sudo journalctl -u "${SVC}" -n 50 --no-pager
-          exit 1
-          EOF
+          trap cleanup EXIT
+          gcloud compute scp "${gce_flags[@]}" target/release/{gpui_telegram_server,fabushi_miniapp_server,publish_fabushi_miniapp} \
+            .github/scripts/{gpui-db-rehearsal.sh,gpui-deploy.py} "$dest:$stage/"
+          gcloud compute ssh "$dest" "${gce_flags[@]}" --command \
+            "sudo -n /usr/bin/python3 -I '$stage/gpui-deploy.py' '$stage' '$GITHUB_SHA' '$expected_version'"
+          curl --silent --fail --max-time 10 -H 'Cache-Control: no-cache' "https://connect.ombhrum.com/api/v1/status?deploy=$GITHUB_SHA" |
+            jq -e --arg v "$expected_version" '.status=="healthy" and .version==$v' >/dev/null
+          curl --silent --fail --max-time 10 https://connect.ombhrum.com/oauth/mcp-client.json |
+            jq -e '.client_name=="Fabushi" and .client_id=="https://connect.ombhrum.com/oauth/mcp-client.json"' >/dev/null

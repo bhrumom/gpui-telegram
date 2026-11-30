@@ -22,7 +22,26 @@ use tempfile::TempDir;
 const CHILD_ENV: &str = "GPUI_TEXT_INPUT_IME_CHILD";
 const CHILD_TARGET_ENV: &str = "GPUI_TEXT_INPUT_IME_TARGET";
 
-fn dispatch_headless_target(target: &str) -> ! {
+const HEADLESS_SUCCESS: &str = "TEXT_INPUT_IME_BODY_COMPLETED";
+
+fn finish_headless_ime(status: i32, from_exit_handler: bool) -> ! {
+    use std::io::Write as _;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    #[cfg(target_os = "macos")]
+    if from_exit_handler {
+        unsafe extern "C" {
+            fn _exit(status: i32) -> !;
+        }
+        // Do not start the exit-handler chain again from within atexit.
+        unsafe { _exit(status) }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = from_exit_handler;
+    std::process::exit(status)
+}
+
+fn dispatch_headless_target(target: &str, from_exit_handler: bool) -> ! {
     let target_owned = target.to_string();
     let outer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         Application::headless()
@@ -49,7 +68,10 @@ fn dispatch_headless_target(target: &str) -> ! {
                     }
                 }));
                 match inner {
-                    Ok(()) => std::process::exit(0),
+                    Ok(()) => {
+                        eprintln!("{HEADLESS_SUCCESS}:{target_owned}");
+                        finish_headless_ime(0, from_exit_handler);
+                    }
                     Err(payload) => {
                         let msg = payload
                             .downcast_ref::<&str>()
@@ -57,7 +79,7 @@ fn dispatch_headless_target(target: &str) -> ! {
                             .or_else(|| payload.downcast_ref::<String>().map(|s| s.as_str()))
                             .unwrap_or("panic");
                         eprintln!("[text_input_ime headless panic] {target_owned}: {msg}");
-                        std::process::exit(101);
+                        finish_headless_ime(101, from_exit_handler);
                     }
                 }
             });
@@ -69,46 +91,70 @@ fn dispatch_headless_target(target: &str) -> ! {
             .or_else(|| payload.downcast_ref::<String>().map(|s| s.as_str()))
             .unwrap_or("panic");
         eprintln!("[text_input_ime outer panic] {target}: {msg}");
-        std::process::exit(101);
+        finish_headless_ime(101, from_exit_handler);
     }
-    std::process::exit(0);
+    finish_headless_ime(102, from_exit_handler);
 }
 
 #[cfg(target_os = "macos")]
 #[used]
 #[unsafe(link_section = "__DATA,__mod_init_func")]
-static MACOS_TEXT_INPUT_HEADLESS_ENTRY: extern "C" fn() = macos_mod_init_text_input_entry;
+static MACOS_TEXT_INPUT_HEADLESS_ENTRY: extern "C" fn() = macos_text_input_headless_entry;
 
 #[cfg(target_os = "macos")]
-extern "C" fn macos_mod_init_text_input_entry() {
+extern "C" fn macos_text_input_after_constructors() {
+    match std::env::var(CHILD_TARGET_ENV) {
+        Ok(target) => dispatch_headless_target(&target, true),
+        Err(err) => {
+            eprintln!("missing text input headless target: {err}");
+            finish_headless_ime(102, true);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+extern "C" fn macos_text_input_headless_entry() {
     if std::env::var(CHILD_ENV).as_deref() == Ok("1") {
-        if let Ok(target) = std::env::var(CHILD_TARGET_ENV) {
-            dispatch_headless_target(&target);
+        // GPUI also registers Mach-O initializers, including its NSWindow class.
+        // The child libtest matches no tests; its main-thread exit runs the real body.
+        unsafe extern "C" {
+            fn atexit(callback: extern "C" fn()) -> i32;
+        }
+        if unsafe { atexit(macos_text_input_after_constructors) } != 0 {
+            eprintln!("could not register text input headless exit handler");
+            finish_headless_ime(102, true);
         }
     }
 }
 
 fn run_in_headless_subprocess(test_fn_name: &str) {
+    #[cfg(not(target_os = "macos"))]
     if std::env::var(CHILD_ENV).as_deref() == Ok("1") {
-        dispatch_headless_target(test_fn_name);
+        dispatch_headless_target(test_fn_name, false);
     }
-    let tmp_dir = TempDir::new().expect("create TempDir");
+    let cfg_dir = TempDir::new().expect("headless config tempdir");
     let exe = std::env::current_exe().expect("current_exe");
-    let output = std::process::Command::new(exe)
-        .env(CHILD_ENV, "1")
+    let mut cmd = std::process::Command::new(exe);
+    cmd.env(CHILD_ENV, "1")
         .env(CHILD_TARGET_ENV, test_fn_name)
-        .env("GPUI_TELEGRAM_CONFIG_DIR", tmp_dir.path())
+        .env("GPUI_TELEGRAM_CONFIG_DIR", cfg_dir.path())
         .env("GPUI_OFFLINE_TEST", "1")
-        .arg("--exact")
-        .arg(test_fn_name)
+        .arg("--exact");
+    #[cfg(target_os = "macos")]
+    cmd.arg("__text_input_ime_headless_child_noop__");
+    #[cfg(not(target_os = "macos"))]
+    cmd.arg(test_fn_name);
+    let output = cmd
         .arg("--nocapture")
         .output()
-        .expect("spawn headless test subprocess");
+        .expect("spawn headless gpui child");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let marker = format!("{HEADLESS_SUCCESS}:{test_fn_name}");
     assert!(
-        output.status.success(),
-        "headless test failed for {test_fn_name}:\nstdout:\n{}\nstderr:\n{}",
+        output.status.success() && stderr.lines().any(|line| line == marker),
+        "headless gpui child failed for {test_fn_name} (status {:?}):\nstdout:\n{}\nstderr:\n{stderr}",
+        output.status,
         String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
     );
 }
 
