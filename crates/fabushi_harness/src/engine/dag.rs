@@ -41,6 +41,7 @@ pub enum DagTaskStatus {
     Pending,
     Running,
     Completed,
+    Skipped,
     Failed,
     Cancelled,
 }
@@ -290,6 +291,40 @@ impl DagExecutionPlan {
         Ok(())
     }
 
+    /// Marks a `Pending` task as `Skipped` (e.g., an untaken conditional branch) and
+    /// optionally cascades to downstream `Pending` tasks whose dependencies include it.
+    pub fn skip_task(&mut self, task_id: &str, cascade: bool) -> Result<Vec<String>, DagError> {
+        let node = self
+            .nodes
+            .get_mut(task_id)
+            .ok_or_else(|| DagError::TaskNotFound {
+                task_id: task_id.to_string(),
+            })?;
+        if node.status != DagTaskStatus::Pending {
+            return Err(DagError::InvalidStateTransition {
+                task_id: task_id.to_string(),
+                from: node.status,
+            });
+        }
+        node.status = DagTaskStatus::Skipped;
+        let mut skipped = vec![task_id.to_string()];
+        if cascade {
+            let mut skipped_set: HashSet<String> = skipped.iter().cloned().collect();
+            for id in &self.topo_order {
+                if let Some(n) = self.nodes.get_mut(id) {
+                    if n.status == DagTaskStatus::Pending
+                        && n.dependencies.iter().any(|d| skipped_set.contains(d))
+                    {
+                        n.status = DagTaskStatus::Skipped;
+                        skipped_set.insert(id.clone());
+                        skipped.push(id.clone());
+                    }
+                }
+            }
+        }
+        Ok(skipped)
+    }
+
     /// Cancels all remaining `Pending` or `Running` nodes.
     pub fn cancel_remaining(&mut self) {
         for node in self.nodes.values_mut() {
@@ -303,7 +338,10 @@ impl DagExecutionPlan {
         self.nodes.values().all(|n| {
             matches!(
                 n.status,
-                DagTaskStatus::Completed | DagTaskStatus::Failed | DagTaskStatus::Cancelled
+                DagTaskStatus::Completed
+                    | DagTaskStatus::Skipped
+                    | DagTaskStatus::Failed
+                    | DagTaskStatus::Cancelled
             )
         })
     }

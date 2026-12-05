@@ -18,6 +18,7 @@ pub enum WorkflowNodeKind {
     Agent,
     Image,
     Trigger,
+    Run,
     Condition,
     Approval,
     Output,
@@ -26,7 +27,7 @@ pub enum WorkflowNodeKind {
 }
 
 impl WorkflowNodeKind {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Text,
         Self::Prompt,
         Self::Asset,
@@ -34,6 +35,7 @@ impl WorkflowNodeKind {
         Self::Agent,
         Self::Image,
         Self::Trigger,
+        Self::Run,
         Self::Condition,
         Self::Approval,
         Self::Output,
@@ -52,6 +54,7 @@ impl WorkflowNodeKind {
             Self::Agent => "agent",
             Self::Image => "image",
             Self::Trigger => "trigger",
+            Self::Run => "run",
             Self::Condition => "condition",
             Self::Approval => "approval",
             Self::Output => "output",
@@ -62,6 +65,11 @@ impl WorkflowNodeKind {
 
     pub const fn is_step(self) -> bool {
         !matches!(self, Self::Text | Self::Note | Self::Shape)
+    }
+
+    /// Returns `true` when this node executes deterministically with zero LLM tokens.
+    pub const fn is_zero_token(self) -> bool {
+        !matches!(self, Self::Llm | Self::Agent | Self::Image)
     }
 
     pub const fn ports(self) -> WorkflowNodePorts {
@@ -77,16 +85,18 @@ pub const fn is_workflow_step_kind(kind: WorkflowNodeKind) -> bool {
 #[serde(rename_all = "lowercase")]
 pub enum WorkflowPortType {
     Text,
+    Json,
     Image,
     File,
 }
 
 impl WorkflowPortType {
-    pub const ALL: [Self; 3] = [Self::Text, Self::Image, Self::File];
+    pub const ALL: [Self; 4] = [Self::Text, Self::Json, Self::Image, Self::File];
 
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Text => "text",
+            Self::Json => "json",
             Self::Image => "image",
             Self::File => "file",
         }
@@ -115,14 +125,19 @@ pub struct WorkflowNodePorts {
     pub outputs: &'static [WorkflowPortType],
 }
 
-const ALL_PORTS: [WorkflowPortType; 3] = WorkflowPortType::ALL;
+const ALL_PORTS: [WorkflowPortType; 4] = WorkflowPortType::ALL;
+const TEXT_JSON_PORTS: [WorkflowPortType; 2] = [WorkflowPortType::Text, WorkflowPortType::Json];
 const TEXT_PORTS: [WorkflowPortType; 1] = [WorkflowPortType::Text];
 const IMAGE_OUT_PORTS: [WorkflowPortType; 2] = [WorkflowPortType::Image, WorkflowPortType::File];
 const EMPTY_PORTS: [WorkflowPortType; 0] = [];
 
 pub const fn workflow_ports(kind: WorkflowNodeKind) -> WorkflowNodePorts {
     match kind {
-        WorkflowNodeKind::Trigger | WorkflowNodeKind::Prompt => WorkflowNodePorts {
+        WorkflowNodeKind::Trigger => WorkflowNodePorts {
+            inputs: &EMPTY_PORTS,
+            outputs: &TEXT_JSON_PORTS,
+        },
+        WorkflowNodeKind::Prompt => WorkflowNodePorts {
             inputs: &EMPTY_PORTS,
             outputs: &TEXT_PORTS,
         },
@@ -130,17 +145,21 @@ pub const fn workflow_ports(kind: WorkflowNodeKind) -> WorkflowNodePorts {
             inputs: &EMPTY_PORTS,
             outputs: &ALL_PORTS,
         },
+        WorkflowNodeKind::Run => WorkflowNodePorts {
+            inputs: &ALL_PORTS,
+            outputs: &ALL_PORTS,
+        },
         WorkflowNodeKind::Llm | WorkflowNodeKind::Agent => WorkflowNodePorts {
             inputs: &ALL_PORTS,
-            outputs: &TEXT_PORTS,
+            outputs: &TEXT_JSON_PORTS,
         },
         WorkflowNodeKind::Image => WorkflowNodePorts {
             inputs: &ALL_PORTS,
             outputs: &IMAGE_OUT_PORTS,
         },
         WorkflowNodeKind::Condition | WorkflowNodeKind::Approval => WorkflowNodePorts {
-            inputs: &TEXT_PORTS,
-            outputs: &TEXT_PORTS,
+            inputs: &TEXT_JSON_PORTS,
+            outputs: &TEXT_JSON_PORTS,
         },
         WorkflowNodeKind::Output => WorkflowNodePorts {
             inputs: &ALL_PORTS,
@@ -155,11 +174,12 @@ pub const fn workflow_ports(kind: WorkflowNodeKind) -> WorkflowNodePorts {
     }
 }
 
-pub const WORKFLOW_PORTS: [(WorkflowNodeKind, WorkflowNodePorts); 12] = [
+pub const WORKFLOW_PORTS: [(WorkflowNodeKind, WorkflowNodePorts); 13] = [
     (
         WorkflowNodeKind::Trigger,
         workflow_ports(WorkflowNodeKind::Trigger),
     ),
+    (WorkflowNodeKind::Run, workflow_ports(WorkflowNodeKind::Run)),
     (
         WorkflowNodeKind::Prompt,
         workflow_ports(WorkflowNodeKind::Prompt),
@@ -443,5 +463,39 @@ impl WorkflowGraph {
             }
         }
         Ok(())
+    }
+}
+
+/// Target execution surface for cross-device (desktop, server, mobile) durable workflows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorkflowExecutionTarget {
+    #[default]
+    Auto,
+    Desktop,
+    RemoteDaemon,
+    MobileWebView,
+    HttpOnly,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_node_and_json_port_are_zero_token_and_serializable() {
+        assert!(WorkflowNodeKind::Run.is_step());
+        assert!(WorkflowNodeKind::Run.is_zero_token());
+        assert!(WorkflowNodeKind::Trigger.is_zero_token());
+        assert!(!WorkflowNodeKind::Llm.is_zero_token());
+        assert!(!WorkflowNodeKind::Agent.is_zero_token());
+        assert_eq!(WorkflowNodeKind::Run.as_str(), "run");
+        assert_eq!(WorkflowPortType::Json.as_str(), "json");
+        assert!(WorkflowNodeKind::Run.ports().inputs.contains(&WorkflowPortType::Json));
+        assert!(WorkflowNodeKind::Run.ports().outputs.contains(&WorkflowPortType::Json));
+
+        let target: WorkflowExecutionTarget =
+            serde_json::from_str(r#""mobile-web-view""#).expect("deserialize target");
+        assert_eq!(target, WorkflowExecutionTarget::MobileWebView);
     }
 }

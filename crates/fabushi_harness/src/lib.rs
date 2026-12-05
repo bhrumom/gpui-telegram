@@ -27,6 +27,7 @@ pub mod storage;
 mod storage_pool;
 pub mod tools;
 pub mod vault;
+pub mod workflows;
 pub mod workspace;
 
 #[cfg(test)]
@@ -189,6 +190,14 @@ pub use tools::catalog::{
 };
 pub use vault::{
     KeyringBackend, OsKeyringProvider, SecretOrigin, SecretReadResult, SecretStore, VaultError,
+};
+pub use workflows::{
+    AiStepOutcome, BrowserExecutionTarget, BrowserRouteError, BrowserRunOutcome,
+    DurableWorkflow, DurableWorkflowEngine, ExecutionSurface, FlowNode, FlowNodeKind,
+    PredicateExpr, ResolvedBrowserRoute, RunOp, SelfHealPatchProposal, SelfHealPolicy,
+    TakeoverRequest, WorkflowAiDriver, WorkflowBrowserBackend, WorkflowEngineError,
+    WorkflowHttpClient, WorkflowRunReport, WorkflowRunState, WorkflowRunStatus,
+    WorkflowSecretResolver, WorkflowStateStore, select_browser_route,
 };
 pub use workspace::{
     OrphanCleanupReport, WorkspaceError, WorkspaceLease, WorkspaceLeaseKind, WorkspaceManager,
